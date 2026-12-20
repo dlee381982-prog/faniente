@@ -1,6 +1,6 @@
 // Precache the whole game on first visit, then serve it from the cache.
 // VERSION is the hash of the html: a new build is a new cache, and the old one is deleted.
-const VERSION = "faniente-fcc3b783f7ca";
+const VERSION = "faniente-981830e31a55";
 const ASSETS = ["./", "./index.html", "./manifest.webmanifest",
                 "./icon-192.png", "./icon-512.png", "./icon-180.png"];
 

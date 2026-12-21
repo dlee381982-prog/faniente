@@ -1207,46 +1207,57 @@
     deadEvenThem: 10,
     singletonPower: 0
   };
+  var SUIT_IX = { C: 0, D: 1, H: 2, S: 3 };
 
   class Memory {
-    seen = new Set;
+    seen = new Uint8Array(64);
+    perSuit = [0, 0, 0, 0];
     static key(c) {
       return `${c.suit}${c.rank}`;
     }
     reset() {
-      this.seen.clear();
+      this.seen.fill(0);
+      this.perSuit[0] = this.perSuit[1] = this.perSuit[2] = this.perSuit[3] = 0;
     }
     note(c) {
-      this.seen.add(Memory.key(c));
+      const su = SUIT_IX[c.suit], i = su * 16 + c.rank;
+      if (!this.seen[i]) {
+        this.seen[i] = 1;
+        this.perSuit[su]++;
+      }
     }
     played(suit, rank) {
-      return this.seen.has(`${suit}${rank}`);
+      return this.seen[SUIT_IX[suit] * 16 + rank] === 1;
     }
     highestRemaining(c, dir, hand) {
-      const ranks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-      const mine = new Set(hand.map((x) => Memory.key(x)));
-      for (const r of ranks) {
+      const base = SUIT_IX[c.suit] * 16, own = distanceFromAce(c.rank, dir);
+      let mine = 0;
+      for (const x of hand)
+        if (x.suit === c.suit)
+          mine |= 1 << x.rank;
+      for (let r = 1;r <= 13; r++) {
         if (r === c.rank)
           continue;
-        if (distanceFromAce(r, dir) >= distanceFromAce(c.rank, dir))
+        if (distanceFromAce(r, dir) >= own)
           continue;
-        const k = `${c.suit}${r}`;
-        if (!this.seen.has(k) && !mine.has(k))
+        if (!this.seen[base + r] && !(mine & 1 << r))
           return false;
       }
       return true;
     }
     strongerUnseen(c, dir, hand) {
-      const ranks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-      const mine = new Set(hand.map((x) => Memory.key(x)));
+      const base = SUIT_IX[c.suit] * 16, own = distanceFromAce(c.rank, dir);
+      let mine = 0;
+      for (const x of hand)
+        if (x.suit === c.suit)
+          mine |= 1 << x.rank;
       let n = 0;
-      for (const r of ranks) {
+      for (let r = 1;r <= 13; r++) {
         if (r === c.rank)
           continue;
-        if (distanceFromAce(r, dir) >= distanceFromAce(c.rank, dir))
+        if (distanceFromAce(r, dir) >= own)
           continue;
-        const k = `${c.suit}${r}`;
-        if (!this.seen.has(k) && !mine.has(k))
+        if (!this.seen[base + r] && !(mine & 1 << r))
           n++;
       }
       return n;
@@ -1254,11 +1265,7 @@
     trumpPlayed(trump) {
       if (!trump)
         return 0;
-      let n = 0;
-      for (const k of this.seen)
-        if (k.startsWith(trump))
-          n++;
-      return n;
+      return this.perSuit[SUIT_IX[trump]];
     }
   }
   var contendValue = (c, led, call) => {
@@ -2348,7 +2355,7 @@
       }
       return total / handSamples;
     };
-    return {
+    const agent = {
       bid(v, highest, forced, s) {
         const fallback = base.bid(v, highest, forced, s);
         if (!master || forced || !SEARCH_BID)
@@ -2409,7 +2416,7 @@
         return best;
       },
       discard: (v) => base.discard(v),
-      play(v, legal) {
+      *think(v, legal) {
         if (legal.length === 1)
           return legal[0];
         if (!v.call)
@@ -2459,6 +2466,7 @@
               copy[Number(k)] = hands[Number(k)].slice();
             total[i] += rollout(v, copy, legal[i], rng, playoutW, opts.winAware ?? 0, matchTo);
           }
+          yield;
         }
         if (!worlds)
           return base.play(v, legal);
@@ -2503,8 +2511,17 @@
           }
         }
         return legal[best];
+      },
+      play(v, legal) {
+        const g = agent.think(v, legal);
+        for (;; ) {
+          const r = g.next();
+          if (r.done)
+            return r.value;
+        }
       }
     };
+    return agent;
   }
 
   // src/ai/config.ts
@@ -2750,7 +2767,7 @@
     s = {
       scores: saved ? [saved.scores[0], saved.scores[1]] : [0, 0],
       target: saved ? saved.target : TARGET_START,
-      dealer: saved ? saved.dealer : 0,
+      dealer: saved ? ((saved.dealer | 0) % 4 + 5) % 4 : 0,
       hands: [[], [], [], []],
       deck: [],
       next: 0,
@@ -2812,6 +2829,7 @@
     };
   }
   function deal2() {
+    stopThinking();
     s.deck = shuffle(makeDeck(), s.rng);
     s.next = 0;
     for (let i = 0;i < 4; i++)
@@ -2955,6 +2973,7 @@
   }
   function beginPlay() {
     s.phase = "play";
+    s.selected.clear();
     s.leader = s.bidWinner;
     s.trick = [];
     s.led = null;
@@ -3034,6 +3053,47 @@
     wrap.appendChild(b);
     setTimeout(() => b.remove(), 3400);
   }
+  var thought = null;
+  var THINK_SLICE_MS = 6;
+  var spot = (seat) => `${s.history.length}:${s.trick.length}:${seat}`;
+  function startThinking(seat) {
+    stopThinking();
+    const legal = legalPlays(s.hands[seat], s.led);
+    const t = { seat, at: spot(seat), gen: agents()[seat].think(view(seat), legal), card: null, timer: 0 };
+    thought = t;
+    const slice = () => {
+      if (thought !== t || t.card)
+        return;
+      const end = performance.now() + THINK_SLICE_MS;
+      do {
+        const r = t.gen.next();
+        if (r.done) {
+          t.card = r.value;
+          return;
+        }
+      } while (performance.now() < end);
+      t.timer = setTimeout(slice, 0);
+    };
+    t.timer = setTimeout(slice, 30);
+  }
+  function stopThinking() {
+    if (thought)
+      clearTimeout(thought.timer);
+    thought = null;
+  }
+  function finishThinking(seat, legal) {
+    const t = thought;
+    thought = null;
+    if (!t || t.seat !== seat || t.at !== spot(seat))
+      return agents()[seat].play(view(seat), legal);
+    clearTimeout(t.timer);
+    while (!t.card) {
+      const r = t.gen.next();
+      if (r.done)
+        t.card = r.value;
+    }
+    return t.card;
+  }
   function step() {
     clearTimeout(pending);
     if (s.trick.length === 4) {
@@ -3050,12 +3110,12 @@
     }
     s.busy = true;
     render();
+    startThinking(seat);
     pending = setTimeout(() => aiPlay(seat), PLAY_STEP_MS);
   }
   function aiPlay(seat) {
-    const ag = agents();
     const legal = legalPlays(s.hands[seat], s.led);
-    const chosen = ag[seat].play(view(seat), legal);
+    const chosen = finishThinking(seat, legal);
     put(seat, legal.some((c) => key2(c) === key2(chosen)) ? chosen : legal[0]);
     render();
     step();
@@ -3173,9 +3233,12 @@
     refreshJournalButton();
     s.scores = [s.scores[0] + sc.delta[0], s.scores[1] + sc.delta[1]];
     const o = outcome(s.scores, s.target);
+    const raisedFrom = o.target !== s.target ? s.target : 0;
     s.target = o.target;
     const bidderSide = teamOf(s.bidWinner) === 0 ? "You" : "Them";
     s.log = sc.set ? `SET — ${bidderSide} bid ${s.highest}, took ${s.won[teamOf(s.bidWinner)]}` : `${bidderSide} made ${s.highest}`;
+    if (raisedFrom)
+      s.log += ` — both past ${raisedFrom}, now playing to ${o.target}`;
     s.phase = o.winner !== null ? "game-over" : "hand-over";
     if (o.winner !== null) {
       s.log = `${o.winner === 0 ? "You win" : "They win"} — ${o.reason === "back-door" ? "out the back door" : "reached " + s.target}`;
@@ -3301,6 +3364,9 @@
     lastDeck = "";
   }
   var POS = ["bottom", "left", "top", "right"];
+  var actionsKind = "";
+  var actionsAt = 0;
+  var FRESH_BUTTON_MS = 300;
   function render() {
     const bn = $("banner");
     bn.className = "banner";
@@ -3427,7 +3493,7 @@
           node = cardNode(c, {});
           handNodes.set(k, node);
         }
-        node.onclick = s.phase === "discard" ? () => {
+        node.onclick = s.phase === "discard" && !s.draws.some((d2) => d2.seat === HUMAN) ? () => {
           if (s.selected.has(k))
             s.selected.delete(k);
           else if (s.selected.size < stock())
@@ -3445,6 +3511,11 @@
       }
     }
     lastOnTable = new Set(s.trick.map((p) => key2(p.card)));
+    const kind = s.phase === "discard" ? `discard:${(s.dealer + s.draws.length + 1) % 4 === HUMAN}` : s.phase;
+    if (kind !== actionsKind) {
+      actionsKind = kind;
+      actionsAt = performance.now();
+    }
     const a = $("actions");
     a.innerHTML = "";
     const prompt = (t) => a.appendChild(el("div", "prompt", t));
@@ -3584,6 +3655,12 @@
       res.addEventListener("click", () => start(saved));
     }
     refreshJournalButton();
+    $("actions").addEventListener("click", (e) => {
+      if (performance.now() - actionsAt < FRESH_BUTTON_MS) {
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }, true);
     $("diamond").addEventListener("click", () => settle());
     document.addEventListener("click", () => {
       if (openToggle !== null) {

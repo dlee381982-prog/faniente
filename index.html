@@ -1056,7 +1056,7 @@
     }
     return best;
   }
-  function decideCall(hand, bid) {
+  function habitCall(hand, bid) {
     const best = callSuit(hand);
     for (const dir of ["high", "low"]) {
       const g = guaranteedWinners(hand, dir);
@@ -1074,8 +1074,60 @@
     }
     return { direction: best.dir, trump: best.suit };
   }
+  var CALL_RULE = envBool("FN_CALL_RULE", true);
+  var CALL_EVEN_W = 1.1;
+  var CALL_SECOND = 1;
+  function callPower(hand, suit, dir) {
+    let x = 0;
+    for (const c of hand)
+      if (c.suit === suit) {
+        const k = distanceFromAce(c.rank, dir);
+        if (k < 99)
+          x += Math.max(0, 7 - k) * (isEven(c) ? CALL_EVEN_W : 1);
+        if (k === 1)
+          x += CALL_SECOND;
+      }
+    return x;
+  }
+  function ruleCall(hand, bid) {
+    let bs = -Infinity, best = { suit: "S", dir: "high" };
+    for (const s of SUITS) {
+      const n = hand.filter((c) => c.suit === s).length;
+      for (const d of ["high", "low"]) {
+        const sc = callPower(hand, s, d) + TRUMP_LEN * n;
+        if (sc > bs) {
+          bs = sc;
+          best = { suit: s, dir: d };
+        }
+      }
+    }
+    let nt = null;
+    for (const d of ["high", "low"]) {
+      const g = guaranteedWinners(hand, d);
+      if (g.total <= bid)
+        continue;
+      const con = SUITS.filter((s) => g.perSuit[s] > 0);
+      if (con.length <= 1) {
+        if (con.length === 1) {
+          const h = callPower(hand, con[0], "high"), l = callPower(hand, con[0], "low");
+          return { direction: h >= l ? "high" : "low", trump: con[0] };
+        }
+        continue;
+      }
+      if (aceCount(hand) >= 2 && suitPower(hand, best.suit, best.dir) >= 14) {
+        if (!nt || g.total >= nt.tot)
+          nt = { tot: g.total, d };
+      }
+    }
+    if (nt)
+      return { direction: nt.d, trump: null };
+    return { direction: best.dir, trump: best.suit };
+  }
+  function decideCall(hand, bid) {
+    return CALL_RULE ? ruleCall(hand, bid) : habitCall(hand, bid);
+  }
   function callConfig() {
-    return { TRUMP_LEN };
+    return { TRUMP_LEN, CALL_RULE };
   }
 
   // src/ai/discard.ts
@@ -1617,7 +1669,7 @@
     return Math.max(us, them) >= 7 && Math.max(us, them) < 16 ? 0.4 : 0;
   }
   function netBid(net, hand, seat, position, highest, bids, margin = 0, scores = [0, 0], target = 21, shapeFrom = 0, timed = 0, soft = 0) {
-    const call = decideCall(hand, Math.max(3, highest + 1));
+    const call = habitCall(hand, Math.max(3, highest + 1));
     let x = bidPhi(hand, call, position, bids, seat);
     if (net[0][0].length === NS + 1)
       x = scorePhi(x, scores[seat % 2], scores[1 - seat % 2], position % 2 === 1, target);
@@ -1776,8 +1828,10 @@
   var SHAPE_FROM = envNum("FN_SHAPE_FROM", 3);
   var SOFT = envNum("FN_SOFT", 2);
   var EVENS5 = envBool("FN_EVENS5", true);
+  var PLAY_FIX = envBool("FN_PLAY_FIX", true);
+  var PARITY_END = envBool("FN_PARITY_END", true);
   function seatConfig() {
-    return { WIN_BID, WIN_SUM: +WIN_NET.flat(2).reduce((a, b) => a + b, 0).toFixed(3), NET_BID, SHAPE_FROM, SOFT, EVENS5, NET_SUM: +BID_NET.flat(2).reduce((a, b) => a + b, 0).toFixed(3) };
+    return { PARITY_END, PLAY_FIX, WIN_BID, WIN_SUM: +WIN_NET.flat(2).reduce((a, b) => a + b, 0).toFixed(3), NET_BID, SHAPE_FROM, SOFT, EVENS5, NET_SUM: +BID_NET.flat(2).reduce((a, b) => a + b, 0).toFixed(3) };
   }
   function makeAgent(difficulty, seat, target = 21, weights, noBlindTrump, tieEps) {
     return expertAgent({
@@ -1791,11 +1845,266 @@
       bidNet: NET_BID ? BID_NET : null,
       shapeFrom: SHAPE_FROM,
       soft: SOFT,
-      evens5: EVENS5
+      evens5: EVENS5,
+      ...PLAY_FIX ? { deadThrow: 1, trumpFirst: true } : {},
+      ...PARITY_END ? { parityEnd: true } : {}
     });
   }
 
+  // src/ai/dds.ts
+  var teamOf2 = (seat) => seat % 2;
+  var H = new Int32Array(4);
+  var cSuit = new Int32Array(32);
+  var cPow = new Int32Array(32);
+  var cEven = new Uint8Array(32);
+  var cTrump = new Uint8Array(32);
+  var nCards = 0;
+  var bidV = 0;
+  var bidTeamV = 0;
+  var trickMode = false;
+  var gameMode = false;
+  var scoreUs = 0;
+  var scoreThem = 0;
+  var targetV = 21;
+  var tt = null;
+  var OPT = { tt: true };
+  var nodeCount = 0;
+  var tCount = [0, 0];
+  function leaf() {
+    const t0 = tCount[0];
+    const t1 = tCount[1];
+    if (trickMode)
+      return tCount[bidTeamV];
+    const d0 = bidTeamV === 0 ? t0 >= bidV ? t0 : -bidV : t0;
+    const d1 = bidTeamV === 1 ? t1 >= bidV ? t1 : -bidV : t1;
+    if (!gameMode)
+      return d0 - d1;
+    const a0 = scoreUs + d0, a1 = scoreThem + d1;
+    const weWin = a0 >= targetV && a0 > a1 || a1 <= -11 && a0 >= -10;
+    const theyWin = a1 >= targetV && a1 > a0 || a0 <= -11 && a1 >= -10;
+    if (weWin && !theyWin)
+      return d0 - d1 + 60;
+    if (theyWin && !weWin)
+      return d0 - d1 - 60;
+    return d0 - d1 + 0.35 * Math.max(0, Math.min(a0, targetV) - Math.min(scoreUs, targetV));
+  }
+  function legalMask(seat, led) {
+    const h = H[seat];
+    if (led < 0)
+      return h;
+    let follow = 0;
+    let m = h;
+    while (m) {
+      const b = m & -m;
+      const i = 31 - Math.clz32(b);
+      if (cSuit[i] === led)
+        follow |= b;
+      m ^= b;
+    }
+    return follow !== 0 ? follow : h;
+  }
+  var contend = (i, led) => cTrump[i] ? 1000 + cPow[i] : cSuit[i] === led ? cPow[i] : -1;
+  function search(seat, led, bestVal, bestSeat, hasEven, n, alpha, beta) {
+    if (n === 4) {
+      const scored = hasEven === 1;
+      if (scored)
+        tCount[teamOf2(bestSeat)]++;
+      let v;
+      if ((H[0] | H[1] | H[2] | H[3]) === 0) {
+        v = leaf();
+      } else {
+        v = search(bestSeat, -1, -1, -1, 0, 0, alpha, beta);
+      }
+      if (scored)
+        tCount[teamOf2(bestSeat)]--;
+      return v;
+    }
+    nodeCount++;
+    let ttKey = "";
+    const alpha0 = alpha, beta0 = beta;
+    if (n === 0 && tt) {
+      ttKey = `${H[0]},${H[1]},${H[2]},${H[3]},${seat},${tCount[0]},${tCount[1]}`;
+      const hit = tt.get(ttKey);
+      if (hit !== undefined) {
+        if (hit.flag === 0)
+          return hit.v;
+        if (hit.flag === 1 && hit.v > alpha)
+          alpha = hit.v;
+        if (hit.flag === 2 && hit.v < beta)
+          beta = hit.v;
+        if (alpha >= beta)
+          return hit.v;
+      }
+    }
+    const mask = legalMask(seat, led);
+    const maximizing = trickMode ? teamOf2(seat) === bidTeamV : teamOf2(seat) === 0;
+    let best = maximizing ? -Infinity : Infinity;
+    let m = mask;
+    while (m) {
+      const b = m & -m;
+      const i = 31 - Math.clz32(b);
+      m ^= b;
+      H[seat] &= ~b;
+      const cv = contend(i, led < 0 ? cSuit[i] : led);
+      const nLed = led < 0 ? cSuit[i] : led;
+      const nBestVal = cv > bestVal ? cv : bestVal;
+      const nBestSeat = cv > bestVal ? seat : bestSeat;
+      const nEven = hasEven | (cEven[i] ? 1 : 0);
+      const v = search((seat + 1) % 4, nLed, nBestVal, nBestSeat, nEven, n + 1, alpha, beta);
+      H[seat] |= b;
+      if (maximizing) {
+        if (v > best)
+          best = v;
+        if (best > alpha)
+          alpha = best;
+      } else {
+        if (v < best)
+          best = v;
+        if (best < beta)
+          beta = best;
+      }
+      if (alpha >= beta)
+        break;
+    }
+    if (n === 0 && tt) {
+      const flag = best <= alpha0 ? 2 : best >= beta0 ? 1 : 0;
+      tt.set(ttKey, { v: best, flag });
+    }
+    return best;
+  }
+  function solve(pos, useTT = true) {
+    const { hands, trick, call, bid, biddingTeam, taken } = pos;
+    const live = [];
+    for (const h of hands)
+      for (const c of h)
+        live.push(c);
+    nCards = live.length;
+    if (nCards > 32)
+      throw new Error(`dds: ${nCards} cards is beyond the 32-card representation`);
+    const index = new Map;
+    for (let i = 0;i < live.length; i++) {
+      const c = live[i];
+      index.set(`${c.suit}${c.rank}`, i);
+      cSuit[i] = SUITS.indexOf(c.suit);
+      cPow[i] = power(c.rank, call.direction);
+      cEven[i] = isEven(c) ? 1 : 0;
+      cTrump[i] = call.trump !== null && c.suit === call.trump ? 1 : 0;
+    }
+    H = new Int32Array(4);
+    for (let s = 0;s < 4; s++) {
+      for (const c of hands[s])
+        H[s] |= 1 << index.get(`${c.suit}${c.rank}`);
+    }
+    bidV = bid;
+    bidTeamV = biddingTeam;
+    trickMode = pos.mode === "tricks";
+    gameMode = pos.mode === "game";
+    scoreUs = pos.scores ? pos.scores[0] : 0;
+    scoreThem = pos.scores ? pos.scores[1] : 0;
+    targetV = pos.target ?? 21;
+    tCount = [taken[0], taken[1]];
+    tt = useTT && OPT.tt ? new Map : null;
+    nodeCount = 0;
+    let led = -1;
+    let bestVal = -1;
+    let bestSeat = -1;
+    let hasEven = 0;
+    for (const p of trick) {
+      const suitIdx = SUITS.indexOf(p.card.suit);
+      if (led < 0)
+        led = suitIdx;
+      const isTrump = call.trump !== null && p.card.suit === call.trump;
+      const pw = power(p.card.rank, call.direction);
+      const cv = isTrump ? 1000 + pw : suitIdx === led ? pw : -1;
+      if (cv > bestVal) {
+        bestVal = cv;
+        bestSeat = p.seat;
+      }
+      if (isEven(p.card))
+        hasEven = 1;
+    }
+    const seatToPlay = trick.length ? (pos.leader + trick.length) % 4 : pos.leader;
+    const value = search(seatToPlay, led, bestVal, bestSeat, hasEven, trick.length, -Infinity, Infinity);
+    return { value, nodes: nodeCount };
+  }
+  function solveMoves(pos, seat) {
+    const hand = pos.hands[seat];
+    const led = pos.trick.length ? pos.trick[0].card.suit : null;
+    const following = led ? hand.filter((c) => c.suit === led) : [];
+    const legal = following.length ? following : hand.slice();
+    const us = teamOf2(seat);
+    const out = [];
+    for (const c of legal) {
+      const hands = pos.hands.map((h, s) => s === seat ? h.filter((x) => !(x.suit === c.suit && x.rank === c.rank)) : h.slice());
+      const trick = pos.trick.concat([{ seat, card: c }]);
+      let sub = { ...pos, hands, trick, leader: pos.trick.length ? pos.leader : seat };
+      if (trick.length === 4) {
+        const ledSuit = trick[0].card.suit;
+        let bv = -1, bs = trick[0].seat, ev = false;
+        for (const p of trick) {
+          const isT = pos.call.trump !== null && p.card.suit === pos.call.trump;
+          const pw = power(p.card.rank, pos.call.direction);
+          const cv = isT ? 1000 + pw : p.card.suit === ledSuit ? pw : -1;
+          if (cv > bv) {
+            bv = cv;
+            bs = p.seat;
+          }
+          if (isEven(p.card))
+            ev = true;
+        }
+        const taken = [pos.taken[0], pos.taken[1]];
+        if (ev)
+          taken[teamOf2(bs)]++;
+        const empty = hands.every((h) => h.length === 0);
+        if (empty) {
+          const d0 = pos.biddingTeam === 0 ? taken[0] >= pos.bid ? taken[0] : -pos.bid : taken[0];
+          const d1 = pos.biddingTeam === 1 ? taken[1] >= pos.bid ? taken[1] : -pos.bid : taken[1];
+          const v = d0 - d1;
+          out.push({ card: c, value: us === 0 ? v : -v });
+          continue;
+        }
+        sub = {
+          hands,
+          trick: [],
+          leader: bs,
+          call: pos.call,
+          bid: pos.bid,
+          biddingTeam: pos.biddingTeam,
+          taken
+        };
+      }
+      const r = solve(sub);
+      out.push({ card: c, value: us === 0 ? r.value : -r.value });
+    }
+    return out;
+  }
+
   // src/ai/expert.ts
+  function exactEnd(v, others, legal) {
+    const call = v.call;
+    const full = [[], [], [], []];
+    for (const s of [0, 1, 2, 3])
+      full[s] = s === v.seat ? v.hand.slice() : (others[s] ?? []).slice();
+    const taken = [0, 0];
+    for (const t of v.history) {
+      const r = resolveTrick(t.plays, call);
+      if (r.scores)
+        taken[teamOf(r.winner)]++;
+    }
+    const moves = solveMoves({
+      hands: full,
+      trick: v.trick.slice(),
+      leader: v.trick.length ? v.trick[0].seat : v.seat,
+      call,
+      bid: v.bid ?? 1,
+      biddingTeam: teamOf(v.bidWinner ?? v.seat),
+      taken
+    }, v.seat);
+    return legal.map((c) => {
+      const m = moves.find((x) => x.card.suit === c.suit && x.card.rank === c.rank);
+      return m ? m.value : 0;
+    });
+  }
   var BID_MARGIN = envNum("FN_BID_MARGIN", 0);
   var SEARCH_BID = (() => {
     return envBool("FN_SEARCH_BID", false);
@@ -1920,10 +2229,10 @@
     }
     return out;
   }
-  function dealKept(pool, sizes, void_, rng, need, trump) {
+  function dealKept(pool, sizes, void_, rng, need, trump, dead = 0, trumpFirst = -1) {
     const isT = (c) => c.suit === trump || c.rank === 1;
     const seats = Object.keys(sizes).map(Number);
-    const cards = pool.slice();
+    let cards = pool.slice();
     for (let i = cards.length - 1;i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
       [cards[i], cards[j]] = [cards[j], cards[i]];
@@ -1934,11 +2243,19 @@
     const order = seats.slice().sort((a, b) => need[b] - need[a] || void_[b].size - void_[a].size);
     for (const s of order) {
       for (let n = 0;n < need[s]; n++) {
-        const idx = cards.findIndex((c) => isT(c) && !void_[s].has(c.suit));
+        let idx = -1;
+        if (s === trumpFirst && !void_[s].has(trump))
+          idx = cards.findIndex((c) => c.suit === trump);
+        if (idx < 0)
+          idx = cards.findIndex((c) => isT(c) && !void_[s].has(c.suit));
         if (idx < 0)
           return null;
         out[s].push(cards.splice(idx, 1)[0]);
       }
+    }
+    if (dead > 0) {
+      let left = dead;
+      cards = cards.filter((c) => left > 0 && !isT(c) ? (left--, false) : true);
     }
     const fill = seats.slice().sort((a, b) => void_[b].size - void_[a].size);
     for (const s of fill) {
@@ -2420,7 +2737,7 @@
         if (legal.length === 1)
           return legal[0];
         if (!v.call)
-          return base.play(v, legal);
+          return base2.play(v, legal);
         legal = pruneLeads(v, legal, noBlindTrump, blindTrumpAll);
         legal = pruneDefTrump(v, legal, defNoTrump);
         legal = pruneGoogleLead(v, legal, opts.gLead ?? 0);
@@ -2434,6 +2751,14 @@
         const sizes = handSizes(v);
         const void_ = voids(v);
         const need = keepInfer ? keptNeed(v, sizes, opts.evens5) : null;
+        let deadN = 0;
+        if (opts.deadThrow) {
+          for (const s of [0, 1, 2, 3])
+            if (s !== v.seat)
+              deadN += v.discards?.[s] ?? 0;
+        }
+        if (opts.deadThrow && opts.deadThrow !== 1)
+          deadN = Math.round(deadN * opts.deadThrow);
         const keptFrac = {};
         for (const s of [0, 1, 2, 3]) {
           keptFrac[s] = (HAND_SIZE - (v.discards?.[s] ?? 0)) / HAND_SIZE;
@@ -2444,10 +2769,24 @@
           matchTo += 10;
         const total = legal.map(() => 0);
         let worlds = 0;
+        let endE = [], endO = [];
+        if (opts.parityEnd && v.hand.length <= 3 && v.trick.length > 0 && v.trick.some((p) => p.card.rank % 2 === 0)) {
+          for (let i = 0;i < legal.length; i++) {
+            if (resolveTrick(v.trick.concat([{ seat: v.seat, card: legal[i] }]), v.call).winner % 2 !== v.seat % 2)
+              continue;
+            (legal[i].rank % 2 === 0 ? endE : endO).push(i);
+          }
+        }
+        const endSpot = endE.length > 0 && endO.length > 0;
+        const wantExact = endSpot || !!opts.trace && !opts.traceLight && v.hand.length <= 3;
+        const exact = legal.map(() => 0);
         for (let s = 0;s < samples; s++) {
           let hands = null;
           if (need) {
             for (let tries = 0;tries < 4 && !hands; tries++) {
+              hands = dealKept(pool, sizes, void_, rng, need, v.call.trump, deadN, opts.trumpFirst && v.bidWinner !== null ? v.bidWinner : -1);
+            }
+            for (let tries = 0;tries < 4 && !hands && (deadN || opts.trumpFirst); tries++) {
               hands = dealKept(pool, sizes, void_, rng, need, v.call.trump);
             }
           }
@@ -2460,6 +2799,11 @@
           if (!hands)
             continue;
           worlds++;
+          if (wantExact) {
+            const ev = exactEnd(v, hands, legal);
+            for (let i = 0;i < legal.length; i++)
+              exact[i] += ev[i];
+          }
           for (let i = 0;i < legal.length; i++) {
             const copy = {};
             for (const k of Object.keys(hands))
@@ -2469,7 +2813,7 @@
           yield;
         }
         if (!worlds)
-          return base.play(v, legal);
+          return base2.play(v, legal);
         const mem = new Memory;
         for (const t of v.history)
           for (const p of t.plays)
@@ -2510,6 +2854,20 @@
             }
           }
         }
+        const base2 = best;
+        if (endSpot && endE.includes(best)) {
+          let o = endO[0], e = endE[0];
+          for (const i of endO)
+            if (exact[i] > exact[o] + 0.000000001 || Math.abs(exact[i] - exact[o]) <= 0.000000001 && vals[i] > vals[o])
+              o = i;
+          for (const i of endE)
+            if (exact[i] > exact[e])
+              e = i;
+          if (exact[o] >= exact[e] - 0.000000001)
+            best = o;
+        }
+        if (opts.trace)
+          opts.trace({ legal, roll: total.map((t) => t / worlds), prior, vals, pick: best, base: base2, exact: wantExact ? exact.map((t) => t / worlds) : null, worlds });
         return legal[best];
       },
       play(v, legal) {
@@ -2892,7 +3250,7 @@
   function afterBidding() {
     if (s.bidWinner === HUMAN) {
       smokeEm();
-      s.suggested = decideCall(s.hands[HUMAN], s.highest);
+      s.suggested = habitCall(s.hands[HUMAN], s.highest);
       s.pickSuit = s.suggested.trump ?? "NT";
       s.pickDir = s.suggested.direction;
       s.phase = "call";

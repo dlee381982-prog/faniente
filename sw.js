@@ -1,6 +1,6 @@
 // Precache the whole game on first visit, then serve it from the cache.
 // VERSION is the hash of the html: a new build is a new cache, and the old one is deleted.
-const VERSION = "faniente-39b951db0ff7";
+const VERSION = "faniente-18827877c69f";
 const REST = ["./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-180.png"];
 
 // "reload" means: ask the server, do not take the browser's own copy. GitHub Pages lets a
